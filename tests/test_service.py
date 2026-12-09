@@ -127,3 +127,10 @@ def test_the_temporary_file_is_always_deleted(tmp_path):
                                                         temp_dir=str(temp)) as frames:
         list(frames)
     assert os.listdir(temp) == []
+
+
+def test_swagger_in_development_has_the_token_button(world):
+    world.engine_settings = world.engine_settings.model_copy(update={"docs": True})
+    schema = world.client().get("/openapi.json").json()
+    assert schema["components"]["securitySchemes"]["ServiceToken"]["scheme"] == "bearer"
+    assert schema["paths"]["/internal/v1/selfie"]["post"]["security"] == [{"ServiceToken": []}]

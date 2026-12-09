@@ -88,7 +88,30 @@ def create_app(engine_settings: EngineSettings | None = None, settings: Settings
         return JSONResponse(content={"status": "ready"})
 
     app.include_router(_routes(engine_settings))
+    _document_auth(app)
     return app
+
+
+def _document_auth(app: FastAPI) -> None:
+    """Describe the service token in the OpenAPI schema, so Swagger (only
+    served with ENGINE_DOCS=true) has an Authorize button. The middleware is
+    what enforces it."""
+    build = app.openapi
+
+    def openapi() -> dict:
+        if app.openapi_schema:
+            return app.openapi_schema
+        schema = build()
+        schema.setdefault("components", {}).setdefault("securitySchemes", {})["ServiceToken"] = {
+            "type": "http", "scheme": "bearer", "description": "A token from ENGINE_SERVICE_TOKENS"}
+        for path, operations in schema.get("paths", {}).items():
+            if path.startswith("/internal/"):
+                for operation in operations.values():
+                    operation["security"] = [{"ServiceToken": []}]
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = openapi
 
 
 def _caller(header: str | None, engine_settings: EngineSettings) -> str | None:
