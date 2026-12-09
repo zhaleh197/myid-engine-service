@@ -1,0 +1,7 @@
+# Local development against the kyc checkout next to this one, so an engine
+# change can be tried here before it is tagged.
+-e ../kyc
+-e .
+pytest>=8.3
+httpx>=0.27
+ruff>=0.7

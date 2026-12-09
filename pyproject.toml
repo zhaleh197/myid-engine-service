@@ -1,0 +1,21 @@
+[project]
+name = "myid-engine-service"
+version = "0.1.0"
+description = "MyID's internal verification engines (OCR, selfie, face match, anti-spoof, liveness, forensics) as a stateless service"
+requires-python = ">=3.10"
+# The engines themselves come from the kyc package, pinned in requirements.txt.
+dependencies = ["kyc"]
+
+[tool.setuptools.packages.find]
+include = ["engine_service*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "SIM"]
+ignore = ["B008", "SIM108"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]

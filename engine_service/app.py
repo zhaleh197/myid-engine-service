@@ -1,0 +1,263 @@
+"""The internal HTTP surface (spec §3, §6).
+
+    uvicorn engine_service.app:app --host 0.0.0.0 --port 8000
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import time
+import uuid
+from functools import lru_cache
+from importlib import metadata
+
+from fastapi import APIRouter, FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import JSONResponse
+from kyc.core.config import Settings, get_settings
+from kyc.core.errors import KycError
+from kyc.core.imaging import decode_image
+from kyc.core.schemas import ModuleResult
+
+from . import __version__
+from .config import EngineSettings, get_engine_settings
+from .engines import Engines, build
+from .errors import PayloadTooLarge, Unauthorized
+from .video import sampled_frames
+
+logger = logging.getLogger("engine_service")
+
+PREFIX = "/internal/v1"
+
+
+def create_app(engine_settings: EngineSettings | None = None, settings: Settings | None = None,
+               engines: Engines | None = None) -> FastAPI:
+    engine_settings = engine_settings.checked() if engine_settings else get_engine_settings()
+    settings = settings or get_settings()
+    engines = engines or build(settings, engine_settings)
+    app = FastAPI(
+        title="MyID engine service (internal)",
+        version=__version__,
+        description="Internal only: called by MyID's backend, never by clients. See specs/01-engine-service.md.",
+        docs_url="/docs" if engine_settings.docs else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if engine_settings.docs else None,
+    )
+    app.state.engines = engines
+    app.state.engine_settings = engine_settings
+    app.state.settings = settings
+
+    @app.middleware("http")
+    async def authenticate_and_log(request: Request, call_next):
+        started = time.perf_counter()
+        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        request.state.request_id = request_id
+        request.state.caller = None
+        if request.url.path.startswith("/internal/"):
+            caller = _caller(request.headers.get("Authorization"), engine_settings)
+            if caller is None:
+                denied = Unauthorized("A valid service token is required")
+                response = JSONResponse(status_code=401, content=denied.to_dict())
+                response.headers["X-Request-Id"] = request_id
+                logger.warning("request_id=%s path=%s status=401", request_id, request.url.path)
+                return response
+            request.state.caller = caller
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = request_id
+        # No image, value or token is ever logged: who, what, how it went, how long.
+        logger.info("request_id=%s caller=%s %s %s status=%s ms=%.0f", request_id, request.state.caller,
+                    request.method, request.url.path, response.status_code, (time.perf_counter() - started) * 1000)
+        return response
+
+    @app.exception_handler(KycError)
+    async def handle_kyc_error(request: Request, exc: KycError) -> JSONResponse:
+        if exc.http_status >= 500:
+            logger.exception("request_id=%s engine error: %s", getattr(request.state, "request_id", "-"), exc.code)
+        return JSONResponse(status_code=exc.http_status, content=exc.to_dict())
+
+    @app.get("/health", include_in_schema=False)
+    def health() -> dict:
+        return {"status": "ok"}
+
+    @app.get("/ready", include_in_schema=False)
+    def ready() -> JSONResponse:
+        missing = [name for name in _model_files(settings) if not settings.model_path(name).is_file()]
+        if missing:
+            return JSONResponse(status_code=503, content={"status": "not_ready", "missing_models": missing})
+        return JSONResponse(content={"status": "ready"})
+
+    app.include_router(_routes(engine_settings))
+    return app
+
+
+def _caller(header: str | None, engine_settings: EngineSettings) -> str | None:
+    if not header or not header.startswith("Bearer "):
+        return None
+    given = header[len("Bearer "):].strip().encode()
+    found = None
+    for name, token in engine_settings.service_tokens.items():
+        # Constant time, and every token is compared, so timing reveals nothing.
+        if hmac.compare_digest(given, token.encode()):
+            found = name
+    return found
+
+
+def _read(upload: UploadFile | None, limit: int, what: str) -> bytes | None:
+    if upload is None:
+        return None
+    data = upload.file.read(limit + 1)
+    if len(data) > limit:
+        raise PayloadTooLarge(f"{what} is larger than {limit} bytes", details={"limit": limit})
+    return data
+
+
+def _engines(request: Request) -> Engines:
+    return request.app.state.engines
+
+
+def _routes(es: EngineSettings) -> APIRouter:
+    router = APIRouter(prefix=PREFIX)
+    on = set(es.enabled)
+
+    def frames(video: bytes, fps: float):
+        return sampled_frames(video, fps=fps, max_seconds=es.max_video_seconds, max_side=es.video_max_side)
+
+    if "ocr" in on:
+        @router.post("/ocr", response_model=ModuleResult, summary="Read an identity document")
+        def ocr(request: Request, file: UploadFile = File(...), profile: str | None = Form(None),
+                return_portrait: bool = Form(True), return_card: bool = Form(False)) -> ModuleResult:
+            data = _read(file, es.max_image_bytes, "file")
+            return _engines(request).ocr(data, profile, return_portrait=return_portrait, return_card=return_card)
+
+    if "forensics" in on:
+        @router.post("/forensics", response_model=ModuleResult, summary="Signs that a card photo was edited")
+        def forensics(request: Request, file: UploadFile = File(...),
+                      profile: str | None = Form(None)) -> ModuleResult:
+            return _engines(request).forensics(_read(file, es.max_image_bytes, "file"), profile)
+
+    if "selfie" in on:
+        @router.post("/selfie", response_model=ModuleResult, summary="Choose the selfie from a short clip")
+        def selfie(request: Request, video: UploadFile = File(...),
+                   still: UploadFile | None = File(None)) -> ModuleResult:
+            clip = _read(video, es.max_video_bytes, "video")
+            still_bytes = _read(still, es.max_image_bytes, "still")
+            still_image = decode_image(still_bytes) if still_bytes else None
+            with frames(clip, es.selfie_sample_fps) as sampled:
+                return _engines(request).selfie(sampled, still_image)
+
+    if "face_match" in on:
+        @router.post("/face-match", response_model=ModuleResult, summary="Card face vs selfie")
+        def face_match(request: Request, reference: UploadFile = File(...), selfie: UploadFile = File(...),
+                       selfie_token: str = Form(...)) -> ModuleResult:
+            return _engines(request).face_match(_read(reference, es.max_image_bytes, "reference"),
+                                                _read(selfie, es.max_image_bytes, "selfie"), selfie_token)
+
+    if "antispoof" in on:
+        @router.post("/antispoof", response_model=ModuleResult, summary="Is the selfie a live person")
+        def antispoof(request: Request, selfie: UploadFile = File(...),
+                      selfie_token: str = Form(...)) -> ModuleResult:
+            return _engines(request).antispoof(_read(selfie, es.max_image_bytes, "selfie"), selfie_token)
+
+    if "liveness" in on:
+        @router.post("/liveness/challenge", summary="Tasks for the person to do on video")
+        def challenge(request: Request, task_count: int | None = Form(None, ge=1, le=5)) -> dict:
+            return _engines(request).challenge(task_count)
+
+        @router.post("/liveness", response_model=ModuleResult, summary="Check a recorded liveness clip")
+        def liveness(request: Request, video: UploadFile = File(...), selfie: UploadFile = File(...),
+                     selfie_token: str = Form(...), challenge_token: str = Form(...)) -> ModuleResult:
+            clip = _read(video, es.max_video_bytes, "video")
+            selfie_bytes = _read(selfie, es.max_image_bytes, "selfie")
+            with frames(clip, es.liveness_sample_fps) as sampled:
+                return _engines(request).liveness(sampled, selfie_bytes, selfie_token, challenge_token)
+
+    @router.get("/info", summary="What produces the answers: versions, models, thresholds")
+    def info(request: Request) -> dict:
+        settings: Settings = request.app.state.settings
+        return {
+            "service": "myid-engine-service",
+            "service_version": __version__,
+            "kyc_version": _package_version("kyc"),
+            "contract": PREFIX,
+            "enabled": sorted(on),
+            "modules": _module_versions(),
+            "models": _model_hashes(str(settings.models_dir), tuple(_model_files(settings))),
+            "thresholds": _thresholds(settings),
+        }
+
+    return router
+
+
+# ---------------------------------------------------------------------- info
+
+SECTIONS = ("ocr", "face_quality", "face_match", "antispoof", "liveness", "forensics")
+
+
+def _thresholds(settings: Settings) -> dict:
+    return {name: getattr(settings, name).model_dump(mode="json") for name in SECTIONS}
+
+
+def _model_files(settings: Settings) -> list[str]:
+    """Every model file the engines' settings name (antispoof's carry a
+    `:scale` suffix)."""
+    names: set[str] = set()
+
+    def walk(value):
+        if isinstance(value, dict):
+            for v in value.values():
+                walk(v)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v)
+        elif isinstance(value, str) and ".onnx" in value:
+            names.add(value.split(":")[0])
+
+    walk(_thresholds(settings))
+    return sorted(names)
+
+
+@lru_cache(maxsize=8)
+def _model_hashes(models_dir: str, names: tuple[str, ...]) -> dict:
+    from pathlib import Path
+
+    out = {}
+    for name in names:
+        path = Path(models_dir) / name
+        if not path.is_file():
+            out[name] = None
+            continue
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        out[name] = digest.hexdigest()
+    return out
+
+
+def _module_versions() -> dict:
+    import importlib
+
+    out = {}
+    for module in ("ocr", "face_capture", "face_match", "antispoof", "liveness", "forensics"):
+        try:
+            mod = importlib.import_module(f"kyc.modules.{module}.pipeline")
+            out[module] = getattr(mod, "MODULE_VERSION", None)
+        except Exception:  # an engine that cannot even import is reported, not fatal here
+            out[module] = None
+    return out
+
+
+def _package_version(name: str) -> str | None:
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def __getattr__(name: str):
+    # `uvicorn engine_service.app:app` builds the app on first use, so
+    # importing this module (tests) does not need the production settings.
+    if name == "app":
+        return create_app()
+    raise AttributeError(name)

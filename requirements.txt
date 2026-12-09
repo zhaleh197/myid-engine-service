@@ -1,0 +1,4 @@
+# The engines: the kyc package at a fixed tag. Moving this pin is how the
+# engines are upgraded (spec §7). Private repository: pip needs a GitHub
+# token, e.g. a build secret in Docker.
+kyc @ git+https://github.com/zhaleh197/kyc.git@engines-v0.1.0
