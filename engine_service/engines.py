@@ -107,10 +107,11 @@ class Engines:
 
     # ------------------------------------------------------------------ selfie
 
-    def selfie(self, frames: Iterable[tuple[float, np.ndarray]], still: np.ndarray | None) -> ModuleResult:
+    def selfie(self, frames: Iterable[tuple[float, np.ndarray]], still: np.ndarray | None,
+               check_modes: dict[str, str] | None = None) -> ModuleResult:
         """Run the face-capture session over a recorded clip (spec §5.2)."""
         pipeline = self._capture_factory()
-        session = pipeline.start()
+        session = pipeline.start(check_modes or None)
         sid = session.session_id
         state = "SEARCHING"
         still_used = False
@@ -264,6 +265,9 @@ def build(settings: Settings, engine_settings: EngineSettings) -> Engines:
         forensics=lambda: DocumentForensicsPipeline(settings) if settings.forensics.enabled else None,
         face_match=lambda lookup: FaceMatchPipeline(settings, capture_lookup=lookup),
         antispoof=lambda lookup: AntiSpoofPipeline(settings, capture_lookup=lookup),
-        capture=lambda: FaceCapturePipeline(settings),
+        # MyID, not an end user, chooses the checks (spec §5.2), so per-request
+        # modes are honoured here when the deployment allows it.
+        capture=lambda: FaceCapturePipeline(
+            settings.model_copy(update={"adjustable_checks": engine_settings.check_overrides})),
         liveness=lambda lookup: LivenessPipeline(settings, capture_lookup=lookup),
     )

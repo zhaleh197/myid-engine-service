@@ -70,7 +70,8 @@ class FakeCapturePipeline:
         self.state = "SEARCHING"
         self.capture = None
 
-    def start(self):
+    def start(self, check_modes=None):
+        self.check_modes = check_modes
         return type("S", (), {"session_id": "s1"})()
 
     def _fb(self, hints=()):

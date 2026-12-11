@@ -152,3 +152,38 @@ def test_profile_is_a_list_with_a_default(world):
     assert r.status_code == 422 and world.ocr.calls == []
     client.post("/internal/v1/ocr", headers=AUTH, files={"file": ("c.jpg", jpeg(frame()), "image/jpeg")})
     assert world.ocr.calls == [("ir_national_card_front", True, False)]
+
+
+def test_myid_chooses_the_selfie_checks(client, world, tmp_path):
+    video = write_video(tmp_path / "selfie.mp4", frames=20)
+    r = client.post("/internal/v1/selfie", headers=AUTH, files={"video": ("v.mp4", video, "video/mp4")},
+                    data={"check_background": "off", "check_gaze": "info"})
+    assert r.status_code == 200, r.text
+    assert world.capture.check_modes == {"background": "off", "gaze": "info"}  # only what differs from the defaults
+    modes = r.json()["data"]["check_modes"]
+    assert modes["background"] == "off" and modes["sharpness"] == "block" and modes["even_lighting"] == "info"
+    bad = client.post("/internal/v1/selfie", headers=AUTH, files={"video": ("v.mp4", video, "video/mp4")},
+                      data={"check_background": "maybe"})
+    assert bad.status_code == 422
+
+
+def test_the_checks_can_be_locked_per_deployment(world, tmp_path):
+    world.engine_settings = world.engine_settings.model_copy(update={"check_overrides": False})
+    client = world.client()
+    video = write_video(tmp_path / "selfie.mp4", frames=20)
+    r = client.post("/internal/v1/selfie", headers=AUTH, files={"video": ("v.mp4", video, "video/mp4")},
+                    data={"check_background": "off"})
+    assert r.status_code == 403 and r.json()["error"] == "checks_locked"
+    ok = client.post("/internal/v1/selfie", headers=AUTH, files={"video": ("v.mp4", video, "video/mp4")})
+    assert ok.status_code == 200  # the defaults are always fine
+
+
+def test_the_real_capture_pipeline_accepts_the_chosen_checks():
+    from kyc.core.config import Settings
+
+    from engine_service.config import EngineSettings
+    from engine_service.engines import build
+
+    engines = build(Settings(), EngineSettings(service_tokens={"a": "t" * 32}, signing_key=KEY).checked())
+    session = engines._capture_factory().start({"background": "off"})  # no ChecksLocked
+    assert session.check_modes == {"background": "off"}

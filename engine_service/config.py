@@ -37,6 +37,10 @@ class EngineSettings(BaseSettings):
     selfie_sample_fps: float = 4.0
     liveness_sample_fps: float = 5.0
 
+    # MyID (not an end user) may choose per request which selfie checks
+    # block, are only reported, or are skipped. False locks them to KYC_*.
+    check_overrides: bool = True
+
     selfie_token_ttl_s: int = 3600
     challenge_ttl_s: int = 300
 

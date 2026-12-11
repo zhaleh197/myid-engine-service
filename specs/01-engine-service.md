@@ -138,6 +138,19 @@ and must match the stream's face (`still_face_mismatch`) and not be blurrier
 (`face_blurry`). No qualifying stream → `fail` with the most frequent
 hints, so MyID can tell the person what to fix.
 
+**Which checks apply is MyID's choice.** Each selfie check group of 02
+(`single_person`, `distance`, `lighting`, `even_lighting`, `sharpness`,
+`head_pose`, `eyes_open`, `mouth_closed`, `gaze`, `no_cover`, `background`)
+is a form field `check_<group>` = `block` (must pass), `info` (reported in
+`reasons` only) or `off` (skipped); empty means the deployment's default
+(`KYC_FACE_QUALITY_CHECK_MODES`). In `kyc` only a debug or demo deployment
+lets a request relax a check, because the request comes from the end user's
+device; here it comes from MyID's backend, where the policy lives. The
+answer's `data.check_modes` records what the selfie was judged by.
+`ENGINE_CHECK_OVERRIDES=false` locks a deployment to its defaults (403
+`checks_locked` when a request differs). A face must always be found, and
+the still must always show the same person as the clip.
+
 ### 5.3 Liveness (`/liveness/challenge`, `/liveness`)
 
 1. MyID asks for a challenge **before** the recording. The engine picks the

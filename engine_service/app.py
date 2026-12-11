@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import logging
 import time
 import uuid
@@ -20,6 +21,8 @@ from kyc.core.config import Settings, get_settings
 from kyc.core.errors import KycError
 from kyc.core.imaging import decode_image
 from kyc.core.schemas import ModuleResult
+from kyc.modules.face_capture import quality
+from kyc.modules.face_capture.pipeline import ChecksLocked
 from kyc.modules.ocr.profiles import DEFAULT_PROFILE_ID, list_profiles
 
 from . import __version__
@@ -37,6 +40,27 @@ PREFIX = "/internal/v1"
 Profile = Enum("Profile", {p.id: p.id for p in list_profiles()}, type=str)
 SELFIE_HELP = "The selfie from /selfie (`data.selfie_base64`, saved as a JPEG file)"
 TOKEN_HELP = "`data.selfie_token` from /selfie, for exactly this selfie"
+CheckMode = Enum("CheckMode", {m: m for m in quality.CHECK_MODES}, type=str)
+CHECK_HELP = {
+    "single_person": "Only one person in the frame / فقط یک نفر در کادر",
+    "distance": "Face size and position: not too far, too close, off-centre or cut off / فاصله و جای صورت در کادر",
+    "lighting": "Not too dark or too bright / نور کم یا زیاد",
+    "even_lighting": "Light on both sides of the face / نور یکنواخت روی صورت",
+    "sharpness": "Not blurry / تار نبودن",
+    "head_pose": "Head straight, not turned or tilted / سر صاف و رو به دوربین",
+    "eyes_open": "Eyes open / چشم باز",
+    "mouth_closed": "Mouth closed / دهان بسته",
+    "gaze": "Looking at the camera / نگاه به دوربین",
+    "no_cover": "Nothing covering the face (mask, hand, sunglasses) / چیزی روی صورت نباشد",
+    "background": "Plain background behind the person / پس‌زمینهٔ ساده",
+}
+CHECK_MODE_HELP = " `block` = must pass; `info` = only reported in `reasons`; `off` = not checked."
+CHECK_HELP = {group: text + "." + CHECK_MODE_HELP for group, text in CHECK_HELP.items()}
+SELFIE_DESCRIPTION = (
+    "Runs the selfie checks over the clip and returns the chosen selfie with its `selfie_token`. Each "
+    "`check_*` field chooses one check: `block` (must pass), `info` (reported only) or `off` (skipped); the "
+    "defaults are this deployment's. `data.check_modes` says what the selfie was judged by. Some checks always "
+    "block: a face must be found, and the still must show the same person as the clip.")
 PROFILE_HELP = "Document type: " + "; ".join(f"`{p.id}` = {p.name_en} ({p.name_fa})" for p in list_profiles())
 
 
@@ -96,7 +120,7 @@ def create_app(engine_settings: EngineSettings | None = None, settings: Settings
             return JSONResponse(status_code=503, content={"status": "not_ready", "missing_models": missing})
         return JSONResponse(content={"status": "ready"})
 
-    app.include_router(_routes(engine_settings))
+    app.include_router(_routes(engine_settings, settings))
     _document_auth(app)
     return app
 
@@ -148,7 +172,7 @@ def _engines(request: Request) -> Engines:
     return request.app.state.engines
 
 
-def _routes(es: EngineSettings) -> APIRouter:
+def _routes(es: EngineSettings, settings: Settings) -> APIRouter:
     router = APIRouter(prefix=PREFIX)
     on = set(es.enabled)
 
@@ -175,16 +199,37 @@ def _routes(es: EngineSettings) -> APIRouter:
             return _engines(request).forensics(_read(file, es.max_image_bytes, "file"), profile.value)
 
     if "selfie" in on:
-        @router.post("/selfie", response_model=ModuleResult, summary="Choose the selfie from a short clip")
-        def selfie(request: Request,
-                   video: UploadFile = File(..., description="Short front-camera clip, MP4 or WebM, not mirrored"),
-                   still: UploadFile | None = File(None, description="Optional: a photo taken right after the clip")
-                   ) -> ModuleResult:
+        defaults = quality.resolve_modes(settings.face_quality.check_modes)
+
+        def selfie(request: Request, video: UploadFile, still: UploadFile | None, **checks: CheckMode) -> ModuleResult:
+            modes = {group: checks[f"check_{group}"].value for group in quality.CHECK_GROUPS}
+            changed = {g: m for g, m in modes.items() if m != defaults[g]}
+            if changed and not es.check_overrides:
+                raise ChecksLocked("This deployment does not allow choosing the selfie checks",
+                                   details={"changed": changed})
             clip = _read(video, es.max_video_bytes, "video")
             still_bytes = _read(still, es.max_image_bytes, "still")
             still_image = decode_image(still_bytes) if still_bytes else None
             with frames(clip, es.selfie_sample_fps) as sampled:
-                return _engines(request).selfie(sampled, still_image)
+                result = _engines(request).selfie(sampled, still_image, changed)
+            result.data["check_modes"] = modes  # what this selfie was judged by, for MyID's record
+            return result
+
+        # One dropdown per check in Swagger: the signature is built from kyc's check groups.
+        params = [
+            inspect.Parameter("request", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Request),
+            inspect.Parameter("video", inspect.Parameter.KEYWORD_ONLY, annotation=UploadFile, default=File(
+                ..., description="Short front-camera clip, MP4 or WebM, not mirrored")),
+            inspect.Parameter("still", inspect.Parameter.KEYWORD_ONLY, annotation=UploadFile | None, default=File(
+                None, description="Optional: a photo taken right after the clip (sharper than a video frame)")),
+        ] + [
+            inspect.Parameter(f"check_{group}", inspect.Parameter.KEYWORD_ONLY, annotation=CheckMode,
+                              default=Form(CheckMode(defaults[group]), description=CHECK_HELP[group]))
+            for group in quality.CHECK_GROUPS
+        ]
+        selfie.__signature__ = inspect.Signature(params, return_annotation=ModuleResult)
+        router.post("/selfie", response_model=ModuleResult, summary="Choose the selfie from a short clip",
+                    description=SELFIE_DESCRIPTION)(selfie)
 
     if "face_match" in on:
         @router.post("/face-match", response_model=ModuleResult, summary="Card face vs selfie")
