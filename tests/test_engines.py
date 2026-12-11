@@ -137,3 +137,18 @@ def test_a_forged_challenge_is_refused(client, tmp_path):
     forged = tokens.sign("challenge", {"tasks": ["BLINK"]}, "f" * 40)
     r = liveness(client, tmp_path, challenge=forged)
     assert r.status_code == 422 and r.json()["error"] == "challenge_token_invalid"
+
+
+def test_profile_is_a_list_with_a_default(world):
+    world.engine_settings = world.engine_settings.model_copy(update={"docs": True})
+    client = world.client()
+    schema = client.get("/openapi.json").json()
+    ref = schema["paths"]["/internal/v1/ocr"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"]["$ref"]
+    profile = schema["components"]["schemas"][ref.split("/")[-1]]["properties"]["profile"]
+    enum = schema["components"]["schemas"][profile["$ref"].split("/")[-1]]["enum"] if "$ref" in profile else profile["enum"]
+    assert enum[0] == "ir_national_card_front" and "iq_national_card_front" in enum
+    r = client.post("/internal/v1/ocr", headers=AUTH, files={"file": ("c.jpg", jpeg(frame()), "image/jpeg")},
+                    data={"profile": "nope"})
+    assert r.status_code == 422 and world.ocr.calls == []
+    client.post("/internal/v1/ocr", headers=AUTH, files={"file": ("c.jpg", jpeg(frame()), "image/jpeg")})
+    assert world.ocr.calls == [("ir_national_card_front", True, False)]

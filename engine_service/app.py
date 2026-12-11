@@ -10,6 +10,7 @@ import hmac
 import logging
 import time
 import uuid
+from enum import Enum
 from functools import lru_cache
 from importlib import metadata
 
@@ -19,6 +20,7 @@ from kyc.core.config import Settings, get_settings
 from kyc.core.errors import KycError
 from kyc.core.imaging import decode_image
 from kyc.core.schemas import ModuleResult
+from kyc.modules.ocr.profiles import DEFAULT_PROFILE_ID, list_profiles
 
 from . import __version__
 from .config import EngineSettings, get_engine_settings
@@ -29,6 +31,13 @@ from .video import sampled_frames
 logger = logging.getLogger("engine_service")
 
 PREFIX = "/internal/v1"
+
+# The document types the OCR knows, so Swagger shows a list and an unknown
+# value is refused before any work.
+Profile = Enum("Profile", {p.id: p.id for p in list_profiles()}, type=str)
+SELFIE_HELP = "The selfie from /selfie (`data.selfie_base64`, saved as a JPEG file)"
+TOKEN_HELP = "`data.selfie_token` from /selfie, for exactly this selfie"
+PROFILE_HELP = "Document type: " + "; ".join(f"`{p.id}` = {p.name_en} ({p.name_fa})" for p in list_profiles())
 
 
 def create_app(engine_settings: EngineSettings | None = None, settings: Settings | None = None,
@@ -148,21 +157,29 @@ def _routes(es: EngineSettings) -> APIRouter:
 
     if "ocr" in on:
         @router.post("/ocr", response_model=ModuleResult, summary="Read an identity document")
-        def ocr(request: Request, file: UploadFile = File(...), profile: str | None = Form(None),
-                return_portrait: bool = Form(True), return_card: bool = Form(False)) -> ModuleResult:
+        def ocr(request: Request,
+                file: UploadFile = File(..., description="Photo of the front of the card, as the camera took it"),
+                profile: Profile = Form(Profile(DEFAULT_PROFILE_ID), description=PROFILE_HELP),
+                return_portrait: bool = Form(True, description="Also return the face on the card "
+                                             "(`data.portrait_base64`), for /face-match"),
+                return_card: bool = Form(False, description="Also return the straightened card image")) -> ModuleResult:
             data = _read(file, es.max_image_bytes, "file")
-            return _engines(request).ocr(data, profile, return_portrait=return_portrait, return_card=return_card)
+            return _engines(request).ocr(data, profile.value, return_portrait=return_portrait,
+                                         return_card=return_card)
 
     if "forensics" in on:
         @router.post("/forensics", response_model=ModuleResult, summary="Signs that a card photo was edited")
-        def forensics(request: Request, file: UploadFile = File(...),
-                      profile: str | None = Form(None)) -> ModuleResult:
-            return _engines(request).forensics(_read(file, es.max_image_bytes, "file"), profile)
+        def forensics(request: Request,
+                      file: UploadFile = File(..., description="The card photo as captured, not a screenshot"),
+                      profile: Profile = Form(Profile(DEFAULT_PROFILE_ID), description=PROFILE_HELP)) -> ModuleResult:
+            return _engines(request).forensics(_read(file, es.max_image_bytes, "file"), profile.value)
 
     if "selfie" in on:
         @router.post("/selfie", response_model=ModuleResult, summary="Choose the selfie from a short clip")
-        def selfie(request: Request, video: UploadFile = File(...),
-                   still: UploadFile | None = File(None)) -> ModuleResult:
+        def selfie(request: Request,
+                   video: UploadFile = File(..., description="Short front-camera clip, MP4 or WebM, not mirrored"),
+                   still: UploadFile | None = File(None, description="Optional: a photo taken right after the clip")
+                   ) -> ModuleResult:
             clip = _read(video, es.max_video_bytes, "video")
             still_bytes = _read(still, es.max_image_bytes, "still")
             still_image = decode_image(still_bytes) if still_bytes else None
@@ -171,25 +188,32 @@ def _routes(es: EngineSettings) -> APIRouter:
 
     if "face_match" in on:
         @router.post("/face-match", response_model=ModuleResult, summary="Card face vs selfie")
-        def face_match(request: Request, reference: UploadFile = File(...), selfie: UploadFile = File(...),
-                       selfie_token: str = Form(...)) -> ModuleResult:
+        def face_match(request: Request,
+                       reference: UploadFile = File(..., description="The card portrait (from /ocr) or the card photo"),
+                       selfie: UploadFile = File(..., description=SELFIE_HELP),
+                       selfie_token: str = Form(..., description=TOKEN_HELP)) -> ModuleResult:
             return _engines(request).face_match(_read(reference, es.max_image_bytes, "reference"),
                                                 _read(selfie, es.max_image_bytes, "selfie"), selfie_token)
 
     if "antispoof" in on:
         @router.post("/antispoof", response_model=ModuleResult, summary="Is the selfie a live person")
-        def antispoof(request: Request, selfie: UploadFile = File(...),
-                      selfie_token: str = Form(...)) -> ModuleResult:
+        def antispoof(request: Request, selfie: UploadFile = File(..., description=SELFIE_HELP),
+                      selfie_token: str = Form(..., description=TOKEN_HELP)) -> ModuleResult:
             return _engines(request).antispoof(_read(selfie, es.max_image_bytes, "selfie"), selfie_token)
 
     if "liveness" in on:
         @router.post("/liveness/challenge", summary="Tasks for the person to do on video")
-        def challenge(request: Request, task_count: int | None = Form(None, ge=1, le=5)) -> dict:
+        def challenge(request: Request, task_count: int | None = Form(
+                None, ge=1, le=5, description="How many tasks (1-5); empty = the configured default")) -> dict:
             return _engines(request).challenge(task_count)
 
         @router.post("/liveness", response_model=ModuleResult, summary="Check a recorded liveness clip")
-        def liveness(request: Request, video: UploadFile = File(...), selfie: UploadFile = File(...),
-                     selfie_token: str = Form(...), challenge_token: str = Form(...)) -> ModuleResult:
+        def liveness(request: Request,
+                     video: UploadFile = File(..., description="Clip of the person doing the challenge's tasks"),
+                     selfie: UploadFile = File(..., description=SELFIE_HELP),
+                     selfie_token: str = Form(..., description=TOKEN_HELP),
+                     challenge_token: str = Form(..., description="`challenge_token` from /liveness/challenge"),
+                     ) -> ModuleResult:
             clip = _read(video, es.max_video_bytes, "video")
             selfie_bytes = _read(selfie, es.max_image_bytes, "selfie")
             with frames(clip, es.liveness_sample_fps) as sampled:
