@@ -21,6 +21,8 @@ from engine_service.engines import Engines
 
 TOKEN = "t" * 32
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+OTHER = "o" * 32
+OTHER_AUTH = {"Authorization": f"Bearer {OTHER}"}
 KEY = "k" * 40
 
 FRONT = FrameMeasure(yaw=0.0, eye_openness=0.30, mouth_width=1.0, face_height=200.0)
@@ -69,6 +71,8 @@ class FakeCapturePipeline:
         self.frames, self.stills = [], []
         self.state = "SEARCHING"
         self.capture = None
+        self.discarded = []
+        self.store = type("Store", (), {"discard": lambda _, sid: self.discarded.append(sid)})()
 
     def start(self, check_modes=None):
         self.check_modes = check_modes
@@ -97,6 +101,10 @@ class FakeCapturePipeline:
         return self._fb()
 
     def result(self, sid, include_selfie=False):
+        if self.state != "CAPTURED":
+            from kyc.modules.face_capture.pipeline import SessionClosed
+
+            raise SessionClosed("Capture session has not finished yet")
         return ModuleResult(module="face_quality", decision=Decision.PASS, score=0.9, data={
             "capture_id": "cap-x", "face_box": list(FACE.box), "metrics": {"sharpness": 150.0},
             "selfie_base64": base64.b64encode(self.capture.jpeg).decode()})
@@ -170,7 +178,7 @@ class World:
         self.settings = Settings(liveness=LivenessSettings(task_pool=["BLINK", "SMILE", "TURN_LEFT"],
                                                            tasks_per_session=2),
                                  antispoof=AntiSpoofSettings(), models_dir=tmp_path / "models")
-        self.engine_settings = EngineSettings(service_tokens={"myid-api": TOKEN}, signing_key=KEY)
+        self.engine_settings = EngineSettings(service_tokens={"myid-api": TOKEN, "other": OTHER}, signing_key=KEY)
         self.ocr = FakeOcr()
         self.capture = FakeCapturePipeline()
         self.lookups: dict[str, FakeLookupEngine] = {}
@@ -180,7 +188,7 @@ class World:
         p = LivenessPipeline(self.settings, capture_lookup=lookup,
                              detector_factory=lambda: FakeDetector(self.script),
                              landmarker_factory=FakeLandmarker, embedder_factory=FakeEmbedder,
-                             antispoof_factory=lambda: [FakeSpoof()])
+                             antispoof_factory=lambda: [FakeSpoof()], rng=InOrder())
         p._measure = lambda face, landmarks: self.script.next()
         return p
 

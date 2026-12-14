@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MyID KYC web SDK - test page</title>
+<style>
+  body{margin:0;background:#020617;color:#e2e8f0;font:14px/1.6 system-ui,Tahoma,sans-serif}
+  main{max-width:760px;margin:auto;padding:20px}
+  h1{font-size:20px;margin:0 0 4px}
+  .note{color:#94a3b8;font-size:13px;margin:0 0 16px}
+  .card{background:#0f172a;border:1px solid #1e293b;border-radius:14px;padding:14px;margin:12px 0}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  button{background:#0891b2;color:#fff;border:0;border-radius:10px;padding:9px 16px;font:inherit;cursor:pointer}
+  button.stop{background:#be123c}
+  button:disabled{opacity:.4;cursor:default}
+  label{display:inline-flex;gap:4px;align-items:center;background:#1e293b;border-radius:8px;padding:3px 8px;font-size:12px}
+  pre{direction:ltr;text-align:left;background:#020617;border:1px solid #1e293b;border-radius:10px;padding:10px;max-height:320px;overflow:auto;font-size:12px}
+  img.selfie{max-width:160px;border-radius:10px;display:block;margin-top:8px}
+  .ok{color:#6ee7b7}.bad{color:#fda4af}
+</style>
+</head>
+<body>
+<main>
+  <h1>تست SDK وب احراز هویت MyID</h1>
+  <p class="note">این صفحه فقط در حالت توسعه است. نقش MyID را مسیرهای <code>/dev/myid</code> بازی می‌کنند: هر درخواست SDK را به موتورها می‌دهند و سلفی را بین دو مرحله نگه می‌دارند.</p>
+
+  <div class="card">
+    <div class="row">
+      <label>زبان <select id="lang"><option value="fa">فارسی</option><option value="en">English</option></select></label>
+      <label title="Instead of the camera: a photo shown as a still video (for machines without a camera)">تصویر آزمایشی به‌جای دوربین <input type="file" id="testImage" accept="image/*"></label>
+    </div>
+    <p class="note" style="margin:8px 0 4px">بررسی‌های سلفی (تیک = اجباری، بدون تیک = خاموش):</p>
+    <div class="row" id="checks"></div>
+  </div>
+
+  <div id="camera"></div>
+
+  <div class="card row">
+    <button id="selfieBtn">۱. گرفتن سلفی</button>
+    <button id="livenessBtn" disabled>۲. بررسی زنده بودن</button>
+    <button id="stopBtn" class="stop" disabled>توقف</button>
+  </div>
+
+  <div class="card">
+    <div id="summary">هنوز چیزی اجرا نشده.</div>
+    <img class="selfie" id="selfieImg" hidden alt="">
+    <pre id="out" hidden></pre>
+  </div>
+</main>
+
+<script type="module">
+import MyIdKyc from './sdk/myid-kyc.js';
+
+const CHECKS = {
+  single_person: 'یک نفر', distance: 'فاصله و جای صورت', lighting: 'نور', even_lighting: 'نور یکنواخت',
+  sharpness: 'وضوح', head_pose: 'سر صاف', eyes_open: 'چشم باز', mouth_closed: 'دهان بسته',
+  gaze: 'نگاه به دوربین', no_cover: 'چیزی روی صورت نباشد', background: 'پس‌زمینه',
+};
+const defaultsOff = new Set(['even_lighting']);
+const checksBox = document.getElementById('checks');
+for (const [key, label] of Object.entries(CHECKS)) {
+  checksBox.insertAdjacentHTML('beforeend',
+    `<label><input type="checkbox" data-check="${key}" ${defaultsOff.has(key) ? '' : 'checked'}> ${label}</label>`);
+}
+const chosenChecks = () => Object.fromEntries([...checksBox.querySelectorAll('input')].map((i) =>
+  [i.dataset.check, i.checked ? 'block' : (defaultsOff.has(i.dataset.check) ? 'info' : 'off')]));
+
+// A photo drawn on a canvas, as a camera stream: lets the flow be tried without a camera.
+let testStream = null;
+document.getElementById('testImage').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  testStream = null;
+  if (!file) return;
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  await img.decode();
+  const canvas = Object.assign(document.createElement('canvas'), { width: 1280, height: 960 });
+  const ctx = canvas.getContext('2d');
+  const draw = () => {
+    // Whole photo in the frame, on a plain light background, like someone in front of a wall.
+    const s = Math.min(canvas.width / img.width, canvas.height / img.height) * 0.75;
+    const w = img.width * s, h = img.height * s;
+    ctx.fillStyle = '#e5e7eb';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+    requestAnimationFrame(draw);
+  };
+  draw();
+  testStream = canvas.captureStream(15);
+});
+
+const $ = (id) => document.getElementById(id);
+let controller = null;
+const common = () => ({ container: '#camera', api: '/dev/myid', lang: $('lang').value, stream: testStream || undefined,
+                        signal: (controller = new AbortController()).signal });
+
+function busy(on) {
+  $('selfieBtn').disabled = on;
+  $('livenessBtn').disabled = on || !window.__hasSelfie;
+  $('stopBtn').disabled = !on;
+}
+function show(title, ok, body) {
+  $('summary').innerHTML = `<b class="${ok ? 'ok' : 'bad'}">${title}</b>`;
+  $('out').hidden = false;
+  $('out').textContent = JSON.stringify(body, null, 2);
+}
+async function run(step) {
+  busy(true);
+  try {
+    await step();
+  } catch (err) {
+    show(`خطا: ${err.message}`, false, { code: err.code, status: err.status, body: err.body });
+  } finally {
+    busy(false);
+  }
+}
+
+$('selfieBtn').onclick = () => run(async () => {
+  $('selfieImg').hidden = true;
+  const result = await MyIdKyc.selfie({ ...common(), startBody: { checks: chosenChecks() } });
+  window.__hasSelfie = result.decision !== 'fail' && !!result.data?.preview;
+  if (result.data?.preview) {
+    $('selfieImg').src = result.data.preview;
+    $('selfieImg').hidden = false;
+    delete result.data.preview;
+  }
+  show(`سلفی: ${result.decision}`, result.decision !== 'fail', result);
+});
+$('livenessBtn').onclick = () => run(async () => {
+  const result = await MyIdKyc.liveness(common());
+  show(`زنده بودن: ${result.decision}`, result.decision === 'pass', result);
+});
+$('stopBtn').onclick = () => controller?.abort();
+</script>
+</body>
+</html>

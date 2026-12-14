@@ -182,6 +182,34 @@ Timestamps: the container's frame times; if they are missing or not
 increasing (some WebM files), frame index / FPS; if FPS is missing,
 30.
 
+### 5.5 Live camera sessions (the web SDK)
+
+Status: added 2026-12-14, when MyID chose to keep its live, guided capture
+on the web. The video endpoints above stay for clients that record.
+
+The browser runs the web SDK (`sdk/web/myid-kyc.js`): it opens the camera,
+streams frames to **MyID's** API and shows the hints and tasks MyID passes
+back. MyID forwards each call to the engine (`docs/MYID_INTEGRATION.md`):
+
+| Method | Path | |
+|---|---|---|
+| POST | `/selfie/sessions` | open; `check_*` fields as for `/selfie` |
+| POST | `/selfie/sessions/{id}/frames` | one frame → `state`, `primary_hint`, `hints` |
+| POST | `/selfie/sessions/{id}/still` | the photo, once `state` is `READY_FOR_STILL` |
+| GET | `/selfie/sessions/{id}/result` | the selfie + `selfie_token` (§4); the session is then forgotten |
+| POST | `/liveness/sessions` | open on a selfie + its token → tasks |
+| POST | `/liveness/sessions/{id}/frames` | one frame → `state`, current task, instruction, time left |
+| GET | `/liveness/sessions/{id}/result` | the verdict; the session is then forgotten |
+
+These run kyc's face-capture and liveness sessions exactly as the kyc demo
+site does, so the guidance and the final decision come from the same
+checks. Unlike the rest of this service they are **stateful**: a session
+lives in the process that opened it, for `expires_in_s` (120 s), so a
+deployment runs one worker or routes a session's calls to one replica
+(§8). A session is visible only to the caller (service token) that opened
+it; any other gets 404. The selfie leaves the engine with `result`; the
+token in it is what MyID sends back for liveness, face match and anti-spoof.
+
 ## 6. Security
 
 - **Network**: not exposed publicly. Kubernetes `ClusterIP` / a private
@@ -246,9 +274,8 @@ Not in this service. When it comes:
 
 ## 10. Open questions (for MyID)
 
-- Does MyID's client record video, or keep streaming frames? A frame-stream
-  mode (`/selfie` and `/liveness` with an ordered list of JPEG frames and
-  their times) is a small addition if needed.
+- ~~Does MyID's client record video, or keep streaming frames?~~ Streaming,
+  on the web: §5.5. Native apps later.
 - Transport: HTTP/JSON+multipart (this spec) or gRPC. HTTP first; gRPC only
   if the per-call overhead matters next to seconds of model time.
 - Re-verification (kyc spec 08) needs a stored face template per customer.
@@ -266,4 +293,6 @@ Not in this service. When it comes:
 | `/selfie`, `/liveness/challenge`, `/liveness` on video | done; tested with fake models, and end to end with the real models on clips made from still photos (selfie, face match and anti-spoof answer; liveness fails, as a photo must). **Not yet on real phone videos** |
 | `/info` with model hashes | done |
 | Real-video calibration (sample FPS, blink at video frame rates) | to do |
-| Frame-stream mode, gRPC, re-verification | open (§10) |
+| Live camera sessions + web SDK + MyID integration guide (§5.5) | done; SDK tried end to end in a browser with the real models, a photo standing in for the camera. **Not yet with a real camera and person** |
+| Shared session store (Redis) for several workers | to do, when one process is not enough |
+| gRPC, re-verification, native SDKs | open (§10) |

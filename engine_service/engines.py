@@ -1,4 +1,5 @@
-"""The kyc engines, driven statelessly (spec §4, §5).
+"""The kyc engines, driven statelessly (spec §4, §5), and as live sessions
+for a camera stream (spec §5.5).
 
 Every request brings what it needs. A selfie arrives with its token and is
 turned into a short-lived in-memory `Capture` that the face match, anti-spoof
@@ -13,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import secrets
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable
 
@@ -29,7 +31,7 @@ from kyc.modules.liveness.tasks import INSTRUCTIONS_EN, INSTRUCTIONS_FA
 
 from . import tokens
 from .config import EngineSettings
-from .errors import ChallengeTokenInvalid, SelfieTokenInvalid
+from .errors import ChallengeTokenInvalid, LiveSessionNotFound, SelfieTokenInvalid
 
 
 class Captures:
@@ -84,6 +86,8 @@ class Engines:
         self._capture_factory = capture
         self._liveness_factory = liveness
         self._rng = rng or secrets.SystemRandom()  # tasks must not be predictable
+        self._owners: dict[tuple[str, str], dict] = {}
+        self._owners_lock = threading.Lock()
 
     def _single(self, name: str, factory: Callable[[], object]):
         with self._shared_lock:
@@ -144,19 +148,24 @@ class Engines:
 
         if state != "CAPTURED":
             return _no_selfie(seen, texts, sampled)
+        result = self._signed_selfie(pipeline, sid)
+        result.data["frames_sampled"] = sampled
+        result.data["still_used"] = still_used
+        return result
+
+    def _signed_selfie(self, pipeline, sid: str) -> ModuleResult:
+        """The finished capture session's result, with the selfie and its token."""
         result = pipeline.result(sid, include_selfie=True)
-        capture = pipeline.get_capture(result.data["capture_id"])
-        jpeg = capture.jpeg
-        result.data.pop("capture_id", None)
+        capture = pipeline.get_capture(result.data.pop("capture_id", None) or "")
+        if capture is None:
+            return result  # the session ended without a selfie (expired): the result says why
         result.data["selfie_token"] = tokens.sign("selfie", {
-            "sha256": tokens.sha256(jpeg),
+            "sha256": tokens.sha256(capture.jpeg),
             "box": [float(v) for v in capture.face_box],
             "kps": np.asarray(capture.kps, float).round(2).tolist(),
             "metrics": {k: float(v) for k, v in capture.metrics.items()},
             "score": float(capture.score),
         }, self.engine.signing_key)
-        result.data["frames_sampled"] = sampled
-        result.data["still_used"] = still_used
         return result
 
     def _capture_from(self, jpeg: bytes, token: str) -> Capture:
@@ -201,8 +210,7 @@ class Engines:
                             self.engine.signing_key)
         return {
             "challenge_token": token,
-            "tasks": [{"task": n, "instruction_fa": INSTRUCTIONS_FA[n], "instruction_en": INSTRUCTIONS_EN[n]}
-                      for n in names],
+            "tasks": _task_list(names),
             "first_instruction_fa": INSTRUCTIONS_FA["BASELINE"],
             "first_instruction_en": INSTRUCTIONS_EN["BASELINE"],
             "task_time_limit_s": cfg.task_time_limit_s,
@@ -238,6 +246,93 @@ class Engines:
             result = pipeline.result(sid)
         result.data.pop("capture_id", None)
         return result
+
+
+    # ------------------------------------------------------------------ live sessions (spec §5.5)
+
+    def _live_capture(self):
+        return self._single("live_capture", self._capture_factory)
+
+    def _live_liveness(self):
+        return self._single("live_liveness", lambda: self._liveness_factory(self.captures.get))
+
+    def _own(self, kind: str, session_id: str, caller: str) -> dict:
+        """A session is visible only to the caller that opened it; anything
+        else is "not found", with no hint that it exists."""
+        with self._owners_lock:
+            entry = self._owners.get((kind, session_id))
+        if entry is None or entry["caller"] != caller:
+            raise LiveSessionNotFound("Unknown or expired session")
+        return entry
+
+    def _open(self, kind: str, session_id: str, caller: str, ttl_s: float, **extra) -> None:
+        now = time.time()
+        with self._owners_lock:
+            for key in [k for k, v in self._owners.items() if v["expires_at"] < now]:
+                del self._owners[key]
+            self._owners[(kind, session_id)] = {"caller": caller, "expires_at": now + ttl_s * 2, **extra}
+
+    def _close(self, kind: str, session_id: str) -> None:
+        with self._owners_lock:
+            self._owners.pop((kind, session_id), None)
+
+    def live_selfie_start(self, caller: str, check_modes: dict[str, str], resolved: dict[str, str]) -> dict:
+        pipeline = self._live_capture()
+        session = pipeline.start(check_modes or None)
+        ttl = self.settings.face_quality.session_ttl_s
+        self._open("selfie", session.session_id, caller, ttl, check_modes=resolved)
+        return {"session_id": session.session_id, "expires_in_s": ttl, "check_modes": resolved}
+
+    def live_selfie_frame(self, caller: str, session_id: str, image: np.ndarray, *, still: bool) -> dict:
+        self._own("selfie", session_id, caller)
+        pipeline = self._live_capture()
+        feedback = (pipeline.submit_still if still else pipeline.submit_frame)(session_id, image)
+        feedback.pop("capture_id", None)
+        return feedback
+
+    def live_selfie_result(self, caller: str, session_id: str) -> ModuleResult:
+        entry = self._own("selfie", session_id, caller)
+        pipeline = self._live_capture()
+        result = self._signed_selfie(pipeline, session_id)  # 409 while the session is still open
+        result.data["check_modes"] = entry["check_modes"]
+        pipeline.store.discard(session_id)  # the selfie now lives with MyID only
+        self._close("selfie", session_id)
+        return result
+
+    def live_liveness_start(self, caller: str, selfie: bytes, selfie_token: str, task_count: int | None) -> dict:
+        capture = self._capture_from(selfie, selfie_token)
+        pipeline = self._live_liveness()
+        with self.captures.hold(capture) as cid:
+            session = pipeline.start(cid, task_count)
+        ttl = self.settings.liveness.session_ttl_s
+        self._open("liveness", session.session_id, caller, ttl)
+        return {
+            "session_id": session.session_id,
+            "tasks": _task_list(t.name for t in session.tasks),
+            "first_instruction_fa": INSTRUCTIONS_FA["BASELINE"],
+            "first_instruction_en": INSTRUCTIONS_EN["BASELINE"],
+            "task_time_limit_s": self.settings.liveness.task_time_limit_s,
+            "expires_in_s": ttl,
+        }
+
+    def live_liveness_frame(self, caller: str, session_id: str, image: np.ndarray) -> dict:
+        self._own("liveness", session_id, caller)
+        feedback = self._live_liveness().submit_frame(session_id, image)
+        feedback.pop("measure", None)
+        return feedback
+
+    def live_liveness_result(self, caller: str, session_id: str) -> ModuleResult:
+        self._own("liveness", session_id, caller)
+        pipeline = self._live_liveness()
+        result = pipeline.result(session_id)  # 409 while the person is still doing the tasks
+        result.data.pop("capture_id", None)
+        pipeline.store.discard(session_id)
+        self._close("liveness", session_id)
+        return result
+
+
+def _task_list(names) -> list[dict]:
+    return [{"task": n, "instruction_fa": INSTRUCTIONS_FA[n], "instruction_en": INSTRUCTIONS_EN[n]} for n in names]
 
 
 def _no_selfie(seen: Counter, texts: dict[str, dict], sampled: int) -> ModuleResult:

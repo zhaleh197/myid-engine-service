@@ -1,0 +1,10 @@
+{
+  "name": "@myid/kyc-web-sdk",
+  "version": "0.1.0",
+  "description": "MyID live selfie and liveness in the browser: camera, frames, hints, tasks",
+  "type": "module",
+  "main": "myid-kyc.js",
+  "files": ["myid-kyc.js"],
+  "license": "UNLICENSED",
+  "private": true
+}

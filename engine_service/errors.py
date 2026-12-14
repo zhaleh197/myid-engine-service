@@ -33,3 +33,8 @@ class VideoUnreadable(KycError):
 class VideoTooLong(KycError):
     code = "video_too_long"
     http_status = 422
+
+
+class LiveSessionNotFound(KycError):
+    code = "session_not_found"
+    http_status = 404
